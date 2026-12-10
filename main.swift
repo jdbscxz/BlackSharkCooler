@@ -666,6 +666,7 @@ struct CoolerDashboardView: View {
         }
         .padding(16)
         .frame(width: 340)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -726,9 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         updateStatusButton()
 
-        popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(
+        let popoverHosting = NSHostingController(
             rootView: CoolerDashboardView(
                 ble: ble,
                 isPopover: true,
@@ -741,6 +740,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
         )
+        popoverHosting.sizingOptions = .preferredContentSize
+
+        popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = popoverHosting
+        popover.contentSize = popoverHosting.sizeThatFits(in: NSSize(width: 340, height: 800))
 
         // Open standalone window on launch so the user sees the full GUI immediately
         showMainWindow()
@@ -784,8 +789,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            if let hc = popover.contentViewController as? NSHostingController<CoolerDashboardView> {
+                popover.contentSize = hc.sizeThatFits(in: NSSize(width: 340, height: 800))
+            }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 
