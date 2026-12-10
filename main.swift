@@ -1,0 +1,831 @@
+import Cocoa
+import SwiftUI
+import CoreBluetooth
+
+// MARK: - Protocol (Black Shark MagCooler 6 Pro, F530/F531/F532 A5-framed)
+
+enum CoolerMode: String, CaseIterable, Identifiable {
+    case overclock = "超频"
+    case smart     = "智享"
+    case silent    = "静音"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .overclock: return "满血制冷"
+        case .smart:     return "智能温控"
+        case .silent:    return "低噪运行"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .overclock: return "flame.fill"
+        case .smart:     return "sparkles"
+        case .silent:    return "leaf.fill"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .overclock: return .orange
+        case .smart:     return .cyan
+        case .silent:    return .green
+        }
+    }
+
+    var command: Data {
+        switch self {
+        case .overclock: return Data([0xA5, 0x06, 0x40, 0x00, 0x00, 0xEB])
+        case .smart:     return Data([0xA5, 0x06, 0x40, 0x01, 0x00, 0xEC])
+        case .silent:    return Data([0xA5, 0x06, 0x40, 0x02, 0x00, 0xED])
+        }
+    }
+}
+
+enum LEDCommand {
+    static let on  = Data([0xA5, 0x05, 0x10, 0x00, 0xBA])
+    static let off = Data([0xA5, 0x05, 0x10, 0x03, 0xBD])
+}
+
+struct CoolerTelemetry: Equatable {
+    let coldTempC: Int
+    let hotTempC: Int
+    let fanRPM: Int
+    let powerWatts: Int
+    let updatedAt: Date
+}
+
+// MARK: - BLE Manager
+
+@MainActor
+final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    nonisolated static let serviceUUID = CBUUID(string: "0000F530-1212-EFDE-1523-785FEABCD123")
+    nonisolated static let notifyUUID  = CBUUID(string: "0000F531-1212-EFDE-1523-785FEABCD123")
+    nonisolated static let writeUUID   = CBUUID(string: "0000F532-1212-EFDE-1523-785FEABCD123")
+    static let telemetryPollCommand = Data([0xA5, 0x04, 0x05, 0xAE])
+    private static let lastPeripheralKey = "LastBlackShark6ProUUID"
+
+    enum ConnectionState: Equatable {
+        case bluetoothUnavailable(String)
+        case scanning
+        case connecting
+        case connected(String)
+        case disconnected
+
+        var isConnected: Bool {
+            if case .connected = self { return true }
+            return false
+        }
+
+        var statusLabel: String {
+            switch self {
+            case .connected: return "已连接"
+            case .scanning: return "正在扫描..."
+            case .connecting: return "正在连接..."
+            case .disconnected: return "未连接"
+            case .bluetoothUnavailable(let msg): return msg
+            }
+        }
+
+        var statusColor: Color {
+            switch self {
+            case .connected: return .green
+            case .scanning, .connecting: return .orange
+            case .disconnected, .bluetoothUnavailable: return .secondary
+            }
+        }
+    }
+
+    var onStatusBarUpdate: (() -> Void)?
+
+    @Published private(set) var state: ConnectionState = .disconnected {
+        didSet { onStatusBarUpdate?() }
+    }
+    @Published private(set) var telemetry: CoolerTelemetry? {
+        didSet { onStatusBarUpdate?() }
+    }
+    @Published private(set) var selectedMode: CoolerMode?
+    @Published private(set) var ledEnabled: Bool?
+    @Published private(set) var deviceName: String = "黑鲨冰封 6 Pro"
+
+    private var central: CBCentralManager!
+    private var peripheral: CBPeripheral?
+    private var writeChar: CBCharacteristic?
+    private var notifyChar: CBCharacteristic?
+    private var pollTimer: Timer?
+    private var reconnectWorkItem: DispatchWorkItem?
+
+    override init() {
+        super.init()
+        central = CBCentralManager(delegate: self, queue: .main)
+    }
+
+    func startScanOrReconnect() {
+        reconnectWorkItem?.cancel()
+        guard central.state == .poweredOn else {
+            updateBluetoothStateMessage()
+            return
+        }
+
+        if let p = peripheral {
+            central.cancelPeripheralConnection(p)
+            peripheral = nil
+            writeChar = nil
+            notifyChar = nil
+        }
+        stopPolling()
+        telemetry = nil
+
+        if let savedStr = UserDefaults.standard.string(forKey: Self.lastPeripheralKey),
+           let savedUUID = UUID(uuidString: savedStr),
+           let known = central.retrievePeripherals(withIdentifiers: [savedUUID]).first {
+            state = .connecting
+            peripheral = known
+            known.delegate = self
+            central.connect(known, options: nil)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if case .connecting = self.state {
+                    self.beginScan()
+                }
+            }
+            reconnectWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
+            return
+        }
+
+        beginScan()
+    }
+
+    private func beginScan() {
+        guard central.state == .poweredOn else { return }
+        if let p = peripheral, p.state != .connected {
+            central.cancelPeripheralConnection(p)
+            peripheral = nil
+        }
+        state = .scanning
+        central.scanForPeripherals(withServices: nil, options: [
+            CBCentralManagerScanOptionAllowDuplicatesKey: true
+        ])
+    }
+
+    func sendMode(_ mode: CoolerMode) {
+        guard writePayload(mode.command) else { return }
+        selectedMode = mode
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.pollTelemetry()
+        }
+    }
+
+    func sendLED(enabled: Bool) {
+        let cmd = enabled ? LEDCommand.on : LEDCommand.off
+        guard writePayload(cmd) else { return }
+        ledEnabled = enabled
+    }
+
+    @discardableResult
+    private func writePayload(_ data: Data) -> Bool {
+        guard let p = peripheral, p.state == .connected, let w = writeChar else {
+            return false
+        }
+        p.writeValue(data, for: w, type: .withoutResponse)
+        return true
+    }
+
+    private func startPolling() {
+        stopPolling()
+        pollTelemetry()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollTelemetry()
+            }
+        }
+    }
+
+    private func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    func pollTelemetry() {
+        writePayload(Self.telemetryPollCommand)
+    }
+
+    private func updateBluetoothStateMessage() {
+        switch central.state {
+        case .poweredOff:
+            state = .bluetoothUnavailable("蓝牙已关闭")
+        case .unauthorized:
+            state = .bluetoothUnavailable("无蓝牙权限")
+        case .unsupported:
+            state = .bluetoothUnavailable("不支持蓝牙")
+        default:
+            state = .bluetoothUnavailable("蓝牙初始化中")
+        }
+    }
+
+    // MARK: - CBCentralManagerDelegate
+
+    nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        Task { @MainActor in
+            if central.state == .poweredOn {
+                self.startScanOrReconnect()
+            } else {
+                self.stopPolling()
+                self.telemetry = nil
+                self.updateBluetoothStateMessage()
+            }
+        }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        let gapName = peripheral.name
+        let candidate = (localName ?? gapName ?? "").lowercased()
+        let compact = candidate.replacingOccurrences(of: " ", with: "")
+        let is6Pro = compact.contains("magcooler6pro") || compact.contains("funcooler6pro") ||
+                     (candidate.contains("black shark") && candidate.contains("6pro"))
+
+        guard is6Pro else { return }
+
+        Task { @MainActor in
+            guard self.peripheral == nil || self.peripheral?.state == .disconnected else { return }
+            self.central.stopScan()
+            self.peripheral = peripheral
+            peripheral.delegate = self
+            self.state = .connecting
+            UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.lastPeripheralKey)
+            self.central.connect(peripheral, options: nil)
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        let name = peripheral.name ?? "Black Shark MagCooler 6Pro"
+        Task { @MainActor in
+            self.reconnectWorkItem?.cancel()
+            self.deviceName = name
+            self.state = .connected(name)
+            peripheral.discoverServices([Self.serviceUUID])
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        Task { @MainActor in
+            self.peripheral = nil
+            self.state = .disconnected
+            self.scheduleReconnect()
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        Task { @MainActor in
+            self.stopPolling()
+            self.writeChar = nil
+            self.notifyChar = nil
+            self.telemetry = nil
+            self.peripheral = nil
+            self.state = .disconnected
+            self.scheduleReconnect()
+        }
+    }
+
+    private func scheduleReconnect() {
+        reconnectWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.beginScan()
+        }
+        reconnectWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    // MARK: - CBPeripheralDelegate
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard error == nil, let services = peripheral.services else { return }
+        for service in services where service.uuid == Self.serviceUUID {
+            peripheral.discoverCharacteristics([Self.notifyUUID, Self.writeUUID], for: service)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard error == nil, let chars = service.characteristics else { return }
+        Task { @MainActor in
+            for c in chars {
+                if c.uuid == Self.notifyUUID {
+                    self.notifyChar = c
+                    peripheral.setNotifyValue(true, for: c)
+                } else if c.uuid == Self.writeUUID {
+                    self.writeChar = c
+                }
+            }
+            if self.writeChar != nil && self.notifyChar?.isNotifying == true {
+                self.startPolling()
+            }
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard error == nil, characteristic.isNotifying else { return }
+        Task { @MainActor in
+            if self.writeChar != nil {
+                self.startPolling()
+            }
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard error == nil, let data = characteristic.value else { return }
+        let bytes = [UInt8](data)
+        guard bytes.count >= 10, bytes[0] == 0xA5, bytes[2] == 0x05 else { return }
+
+        let checksum = bytes.dropLast().reduce(0) { ($0 + Int($1)) & 0xFF }
+        guard UInt8(checksum) == bytes[bytes.count - 1] else { return }
+
+        let parsed = CoolerTelemetry(
+            coldTempC: Int(Int8(bitPattern: bytes[3])),
+            hotTempC: Int(Int8(bitPattern: bytes[4])),
+            fanRPM: Int(bytes[5]) | (Int(bytes[6]) << 8),
+            powerWatts: Int(bytes[7]),
+            updatedAt: Date()
+        )
+
+        Task { @MainActor in
+            self.telemetry = parsed
+        }
+    }
+}
+
+// MARK: - SwiftUI Dashboard View
+
+struct MetricCard: View {
+    let title: String
+    let value: String
+    let unit: String
+    let icon: String
+    let accent: Color
+    let progress: Double? // 0.0 ... 1.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(accent)
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                Text(unit)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            if let progress {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(0.08))
+                        Capsule()
+                            .fill(accent.gradient)
+                            .frame(width: max(4, geo.size.width * min(1, max(0, progress))))
+                    }
+                }
+                .frame(height: 5)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+        )
+    }
+}
+
+struct CoolerDashboardView: View {
+    @ObservedObject var ble: CoolerBLEManager
+    var isPopover: Bool = false
+    var onOpenWindow: (() -> Void)?
+    var onQuit: (() -> Void)?
+
+    private var coldProgress: Double {
+        guard let c = ble.telemetry?.coldTempC else { return 0 }
+        // Lower cold-side temp => higher cooling progress (-10°C = 1.0, 35°C = 0.05)
+        return min(1.0, max(0.05, Double(35 - c) / 45.0))
+    }
+
+    private var hotProgress: Double {
+        guard let h = ble.telemetry?.hotTempC else { return 0 }
+        return min(1.0, max(0.05, Double(h - 20) / 45.0))
+    }
+
+    private var rpmProgress: Double {
+        guard let rpm = ble.telemetry?.fanRPM else { return 0 }
+        return min(1.0, max(0.0, Double(rpm) / 6000.0))
+    }
+
+    private var powerProgress: Double {
+        guard let w = ble.telemetry?.powerWatts else { return 0 }
+        return min(1.0, max(0.0, Double(w) / 35.0))
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            // Header
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.cyan, Color.blue],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "snowflake")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("黑鲨冰封 6 Pro")
+                        .font(.system(size: 15, weight: .semibold))
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(ble.state.statusColor)
+                            .frame(width: 7, height: 7)
+                        Text(ble.state.statusLabel)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    ble.startScanOrReconnect()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.bordered)
+                .clipShape(Circle())
+                .help("重新扫描 / 连接")
+            }
+
+            // 2x2 Telemetry Grid
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                MetricCard(
+                    title: "冷面温度",
+                    value: ble.telemetry.map { "\($0.coldTempC)" } ?? "--",
+                    unit: "°C",
+                    icon: "thermometer.snowflake",
+                    accent: .cyan,
+                    progress: ble.telemetry == nil ? 0 : coldProgress
+                )
+                MetricCard(
+                    title: "热端温度",
+                    value: ble.telemetry.map { "\($0.hotTempC)" } ?? "--",
+                    unit: "°C",
+                    icon: "thermometer.sun.fill",
+                    accent: .orange,
+                    progress: ble.telemetry == nil ? 0 : hotProgress
+                )
+                MetricCard(
+                    title: "风扇转速",
+                    value: ble.telemetry.map { "\($0.fanRPM)" } ?? "--",
+                    unit: "RPM",
+                    icon: "fan.fill",
+                    accent: .blue,
+                    progress: ble.telemetry == nil ? 0 : rpmProgress
+                )
+                MetricCard(
+                    title: "实时功率",
+                    value: ble.telemetry.map { "\($0.powerWatts)" } ?? "--",
+                    unit: "W",
+                    icon: "bolt.fill",
+                    accent: .purple,
+                    progress: ble.telemetry == nil ? 0 : powerProgress
+                )
+            }
+
+            // Cooling Mode Selector
+            VStack(alignment: .leading, spacing: 8) {
+                Text("散热模式")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    ForEach(CoolerMode.allCases) { mode in
+                        let isSelected = ble.selectedMode == mode
+                        Button {
+                            ble.sendMode(mode)
+                        } label: {
+                            VStack(spacing: 5) {
+                                Image(systemName: mode.icon)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(isSelected ? .white : mode.accentColor)
+                                Text(mode.rawValue)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(isSelected ? .white : .primary)
+                                Text(mode.subtitle)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(
+                                        isSelected
+                                            ? AnyShapeStyle(mode.accentColor.gradient)
+                                            : AnyShapeStyle(Color(nsColor: .controlBackgroundColor))
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? mode.accentColor : Color.primary.opacity(0.08),
+                                        lineWidth: 1
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!ble.state.isConnected)
+                        .opacity(ble.state.isConnected ? 1.0 : 0.45)
+                    }
+                }
+            }
+
+            // RGB LED Controls
+            HStack(spacing: 10) {
+                Image(systemName: "lightbulb.led.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [.pink, .purple, .cyan],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Text("RGB 灯效")
+                    .font(.system(size: 13, weight: .medium))
+
+                Spacer()
+
+                Button {
+                    ble.sendLED(enabled: true)
+                } label: {
+                    Text("开启")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 52, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(ble.ledEnabled == true ? Color.accentColor : Color.primary.opacity(0.08))
+                        )
+                        .foregroundStyle(ble.ledEnabled == true ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+                .disabled(!ble.state.isConnected)
+
+                Button {
+                    ble.sendLED(enabled: false)
+                } label: {
+                    Text("关闭")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 52, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(ble.ledEnabled == false ? Color.secondary.opacity(0.35) : Color.primary.opacity(0.08))
+                        )
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .disabled(!ble.state.isConnected)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+            )
+            .opacity(ble.state.isConnected ? 1.0 : 0.5)
+
+            // Footer
+            HStack {
+                if let ts = ble.telemetry?.updatedAt {
+                    Text("已同步 · \(ts.formatted(date: .omitted, time: .standard))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else {
+                    Text("请确保背夹已通电且未连手机")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if isPopover, let onOpenWindow {
+                    Button("独立窗口") {
+                        onOpenWindow()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                }
+                if let onQuit {
+                    Button("退出") {
+                        onQuit()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 340)
+    }
+}
+
+// MARK: - App Icon Generator
+
+@MainActor
+func makeAppIcon() -> NSImage {
+    let size = NSSize(width: 256, height: 256)
+    let img = NSImage(size: size)
+    img.lockFocus()
+    let rect = NSRect(origin: .zero, size: size).insetBy(dx: 16, dy: 16)
+    let path = NSBezierPath(roundedRect: rect, xRadius: 52, yRadius: 52)
+    let gradient = NSGradient(
+        starting: NSColor(calibratedRed: 0.05, green: 0.72, blue: 0.96, alpha: 1),
+        ending: NSColor(calibratedRed: 0.12, green: 0.36, blue: 0.92, alpha: 1)
+    )
+    gradient?.draw(in: path, angle: -45)
+
+    if let sym = NSImage(systemSymbolName: "snowflake", accessibilityDescription: nil) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 120, weight: .semibold)
+        let colored = sym.withSymbolConfiguration(cfg)
+        NSColor.white.set()
+        let symSize = NSSize(width: 140, height: 140)
+        let symRect = NSRect(
+            x: (size.width - symSize.width) / 2,
+            y: (size.height - symSize.height) / 2,
+            width: symSize.width,
+            height: symSize.height
+        )
+        colored?.draw(in: symRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+    }
+    img.unlockFocus()
+    return img
+}
+
+// MARK: - App Delegate
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+    private var mainWindow: NSWindow?
+    private var ble: CoolerBLEManager!
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.applicationIconImage = makeAppIcon()
+
+        ble = CoolerBLEManager()
+        ble.onStatusBarUpdate = { [weak self] in
+            self?.updateStatusButton()
+        }
+
+        // Setup Menu Bar Status Item + Popover
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.action = #selector(togglePopover(_:))
+            button.target = self
+        }
+        updateStatusButton()
+
+        popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = NSHostingController(
+            rootView: CoolerDashboardView(
+                ble: ble,
+                isPopover: true,
+                onOpenWindow: { [weak self] in
+                    self?.popover.performClose(nil)
+                    self?.showMainWindow()
+                },
+                onQuit: {
+                    NSApp.terminate(nil)
+                }
+            )
+        )
+
+        // Open standalone window on launch so the user sees the full GUI immediately
+        showMainWindow()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow()
+        }
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // Keep running in menu bar when window is closed
+        return false
+    }
+
+    private func showMainWindow() {
+        if mainWindow == nil {
+            let view = CoolerDashboardView(
+                ble: ble,
+                isPopover: false,
+                onOpenWindow: nil,
+                onQuit: { NSApp.terminate(nil) }
+            )
+            let hosting = NSHostingController(rootView: view)
+            let win = NSWindow(contentViewController: hosting)
+            win.title = "黑鲨冰封 6 Pro"
+            win.styleMask = [.titled, .closable, .miniaturizable]
+            win.isReleasedWhenClosed = false
+            win.titlebarAppearsTransparent = false
+            win.center()
+            mainWindow = win
+        }
+        mainWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    private func updateStatusButton() {
+        guard let button = statusItem.button else { return }
+        if let img = NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Black Shark Cooler") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+            button.image = img.withSymbolConfiguration(cfg)
+            button.imagePosition = .imageLeading
+        }
+
+        let text: String
+        switch ble.state {
+        case .connected:
+            if let t = ble.telemetry {
+                text = "\(t.coldTempC)°C · \(t.powerWatts)W"
+            } else {
+                text = "已连接"
+            }
+        case .scanning:
+            text = "扫描中"
+        case .connecting:
+            text = "连接中"
+        case .disconnected:
+            text = "未连接"
+        case .bluetoothUnavailable(let msg):
+            text = msg
+        }
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        button.attributedTitle = NSAttributedString(string: " \(text)", attributes: [.font: font])
+    }
+}
+
+// MARK: - Entry Point
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}
