@@ -1,5 +1,6 @@
 import Cocoa
 import SwiftUI
+import Charts
 import CoreBluetooth
 
 // MARK: - Protocol (Black Shark MagCooler 6 Pro, F530/F531/F532 A5-framed)
@@ -49,12 +50,48 @@ enum LEDCommand {
     static let off = Data([0xA5, 0x05, 0x10, 0x03, 0xBD])
 }
 
-struct CoolerTelemetry: Equatable {
+struct CoolerTelemetry: Equatable, Identifiable {
+    let id = UUID()
     let coldTempC: Int
     let hotTempC: Int
     let fanRPM: Int
     let powerWatts: Int
     let updatedAt: Date
+}
+
+enum ChartMetric: String, CaseIterable, Identifiable {
+    case coldTemp = "冷面"
+    case hotTemp  = "热端"
+    case power    = "功率"
+    case rpm      = "转速"
+
+    var id: String { rawValue }
+
+    var unit: String {
+        switch self {
+        case .coldTemp, .hotTemp: return "°C"
+        case .power: return "W"
+        case .rpm: return "RPM"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .coldTemp: return .cyan
+        case .hotTemp:  return .orange
+        case .power:    return .purple
+        case .rpm:      return .blue
+        }
+    }
+
+    func value(for pt: CoolerTelemetry) -> Int {
+        switch self {
+        case .coldTemp: return pt.coldTempC
+        case .hotTemp:  return pt.hotTempC
+        case .power:    return pt.powerWatts
+        case .rpm:      return pt.fanRPM
+        }
+    }
 }
 
 // MARK: - BLE Manager
@@ -106,6 +143,8 @@ final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelega
     @Published private(set) var telemetry: CoolerTelemetry? {
         didSet { onStatusBarUpdate?() }
     }
+    @Published private(set) var history: [CoolerTelemetry] = []
+    private let maxHistoryCount = 120 // ~4 minutes at 2s polling
     @Published private(set) var selectedMode: CoolerMode?
     @Published private(set) var ledEnabled: Bool?
     @Published private(set) var deviceName: String = "黑鲨冰封 6 Pro"
@@ -358,7 +397,15 @@ final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelega
 
         Task { @MainActor in
             self.telemetry = parsed
+            self.history.append(parsed)
+            if self.history.count > self.maxHistoryCount {
+                self.history.removeFirst(self.history.count - self.maxHistoryCount)
+            }
         }
+    }
+
+    func clearHistory() {
+        history.removeAll()
     }
 }
 
@@ -419,11 +466,189 @@ struct MetricCard: View {
     }
 }
 
+// MARK: - SwiftUI Chart Card
+
+struct TelemetryChartCard: View {
+    let history: [CoolerTelemetry]
+    @Binding var selectedMetric: ChartMetric
+    var onClear: (() -> Void)?
+
+    private var values: [Int] {
+        history.map { selectedMetric.value(for: $0) }
+    }
+
+    private var yDomain: ClosedRange<Double> {
+        let lo = Double(values.min() ?? 0)
+        let hi = Double(values.max() ?? 10)
+        switch selectedMetric {
+        case .coldTemp, .hotTemp:
+            let pad = max(2.0, (hi - lo) * 0.25)
+            let minSpan = 6.0
+            let center = (lo + hi) / 2.0
+            let half = max(minSpan / 2.0, (hi - lo) / 2.0 + pad)
+            return floor(center - half)...ceil(center + half)
+        case .power:
+            let minVal = max(0.0, floor(lo - 3.0))
+            let maxVal = max(minVal + 10.0, ceil(hi + 3.0))
+            return minVal...maxVal
+        case .rpm:
+            let minVal = max(0.0, floor((lo - 300.0) / 100.0) * 100.0)
+            let maxVal = max(minVal + 1000.0, ceil((hi + 300.0) / 100.0) * 100.0)
+            return minVal...maxVal
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("实时曲线")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Picker("", selection: $selectedMetric) {
+                    ForEach(ChartMetric.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 176)
+                .controlSize(.small)
+
+                if !history.isEmpty, let onClear {
+                    Button {
+                        onClear()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空曲线记录")
+                }
+            }
+
+            if history.count < 2 {
+                VStack(spacing: 6) {
+                    Image(systemName: "chart.xyaxis.line")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.tertiary)
+                    Text(history.isEmpty ? "连接散热器后自动绘制实时曲线" : "正在采集第 2 个数据点...")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 118)
+            } else {
+                chartBody
+                    .frame(height: 118)
+            }
+
+            // Mini Legend + Min/Max Stats
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(selectedMetric.color)
+                        .frame(width: 6, height: 6)
+                    if let lo = values.min(), let hi = values.max() {
+                        Text("低 \(lo)\(selectedMetric.unit) · 高 \(hi)\(selectedMetric.unit)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    } else {
+                        Text("\(selectedMetric.rawValue) (\(selectedMetric.unit))")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Text("\(history.count) 点 · 近 4 分钟")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var chartBody: some View {
+        let color = selectedMetric.color
+        let yMin = yDomain.lowerBound
+        Chart {
+            ForEach(history) { pt in
+                let val = Double(selectedMetric.value(for: pt))
+                AreaMark(
+                    x: .value("时间", pt.updatedAt),
+                    yStart: .value("基线", yMin),
+                    yEnd: .value(selectedMetric.rawValue, val)
+                )
+                .interpolationMethod(.catmullRom)
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [color.opacity(0.32), color.opacity(0.02)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+
+                LineMark(
+                    x: .value("时间", pt.updatedAt),
+                    y: .value(selectedMetric.rawValue, val)
+                )
+                .interpolationMethod(.catmullRom)
+                .foregroundStyle(color)
+                .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+            }
+
+            if let last = history.last {
+                PointMark(
+                    x: .value("时间", last.updatedAt),
+                    y: .value(selectedMetric.rawValue, Double(selectedMetric.value(for: last)))
+                )
+                .foregroundStyle(color)
+                .symbolSize(30)
+            }
+        }
+        .chartYScale(domain: yDomain)
+        .chartXAxis {
+            AxisMarks(values: .automatic(desiredCount: 3)) { _ in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3]))
+                    .foregroundStyle(Color.primary.opacity(0.08))
+                AxisValueLabel(format: .dateTime.minute().second())
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { _ in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3]))
+                    .foregroundStyle(Color.primary.opacity(0.08))
+                AxisValueLabel()
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .chartLegend(.hidden)
+    }
+}
+
 struct CoolerDashboardView: View {
     @ObservedObject var ble: CoolerBLEManager
     var isPopover: Bool = false
     var onOpenWindow: (() -> Void)?
     var onQuit: (() -> Void)?
+    @State private var selectedChart: ChartMetric = .coldTemp
 
     private var coldProgress: Double {
         guard let c = ble.telemetry?.coldTempC else { return 0 }
@@ -527,6 +752,13 @@ struct CoolerDashboardView: View {
                     progress: ble.telemetry == nil ? 0 : powerProgress
                 )
             }
+
+            // Live Chart Card
+            TelemetryChartCard(
+                history: ble.history,
+                selectedMetric: $selectedChart,
+                onClear: { ble.clearHistory() }
+            )
 
             // Cooling Mode Selector
             VStack(alignment: .leading, spacing: 8) {
@@ -745,7 +977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover = NSPopover()
         popover.behavior = .transient
         popover.contentViewController = popoverHosting
-        popover.contentSize = popoverHosting.sizeThatFits(in: NSSize(width: 340, height: 800))
+        popover.contentSize = popoverHosting.sizeThatFits(in: NSSize(width: 340, height: 1000))
 
         // Open standalone window on launch so the user sees the full GUI immediately
         showMainWindow()
@@ -790,7 +1022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.performClose(sender)
         } else {
             if let hc = popover.contentViewController as? NSHostingController<CoolerDashboardView> {
-                popover.contentSize = hc.sizeThatFits(in: NSSize(width: 340, height: 800))
+                popover.contentSize = hc.sizeThatFits(in: NSSize(width: 340, height: 1000))
             }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()

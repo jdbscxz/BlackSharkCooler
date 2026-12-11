@@ -14,6 +14,7 @@ cp "$DIR/Info.plist" "$APP/Contents/Info.plist"
 swiftc -O \
     -framework Cocoa \
     -framework SwiftUI \
+    -framework Charts \
     -framework CoreBluetooth \
     "$DIR/main.swift" \
     -o "$APP/Contents/MacOS/BlackSharkCooler"
