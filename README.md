@@ -9,7 +9,8 @@ A lightweight, native macOS SwiftUI + CoreBluetooth menu bar & desktop app for c
 - **Dual UI Mode / 独立窗口 + 菜单栏双模式**：启动即显示精致的原生 SwiftUI 仪表窗口；关闭窗口后常驻顶部菜单栏（❄️），随时点击弹出控制面板。
 - **Live Telemetry / 实时状态监控**：每 2 秒自动读取冷面温度（°C）、热端温度（°C）、风扇转速（RPM）与实时功率（W）。
 - **Live Charts / 实时可视化曲线**：基于原生 Swift Charts，支持 **冷面 / 热端 / 功率 / 转速** 四视图独立曲线、自适应 Y 轴缩放、近 4 分钟走势与区间极值显示。
-- **Cooling Modes / 三档散热模式**：一键切换 **超频（Overclock）** / **智享（Smart）** / **静音（Silent）**。
+- **Hardware Start / Pause / 一键启动与暂停制冷**：通过 BLE 硬件指令（`0x06` / `0x07`）一键暂停或恢复半导体制冷（暂停时关闭制冷片、风扇维持余热散出，蓝牙保持在线），并自动同步当前运行/暂停状态。
+- **Cooling Modes / 三档散热模式**：一键切换 **超频（Overclock）** / **智享（Smart）** / **静音（Silent）**，连接后自动同步当前模式与灯效状态。
 - **RGB LED Control / 灯光控制**：一键开启或关闭 RGB 灯效。
 - **Auto Reconnect / 自动重连**：记住上次连接的设备，断电重插后自动回连。
 - **Zero Dependencies / 零第三方依赖**：纯 Swift（SwiftUI + AppKit + CoreBluetooth），无需 Xcode 工程或额外依赖，一条命令即可编译打包。

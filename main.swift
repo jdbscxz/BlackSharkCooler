@@ -50,6 +50,17 @@ enum LEDCommand {
     static let off = Data([0xA5, 0x05, 0x10, 0x03, 0xBD])
 }
 
+enum CoolingPowerCommand {
+    static let resume     = Data([0xA5, 0x05, 0x06, 0x00, 0xB0])
+    static let pause      = Data([0xA5, 0x05, 0x06, 0x01, 0xB1])
+    static let queryState = Data([0xA5, 0x04, 0x07, 0xB0])
+}
+
+enum StateQueryCommand {
+    static let coolingMode = Data([0xA5, 0x04, 0x41, 0xEA])
+    static let ledState    = Data([0xA5, 0x04, 0x11, 0xBA])
+}
+
 struct CoolerTelemetry: Equatable, Identifiable {
     let id = UUID()
     let coldTempC: Int
@@ -147,6 +158,9 @@ final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelega
     private let maxHistoryCount = 120 // ~4 minutes at 2s polling
     @Published private(set) var selectedMode: CoolerMode?
     @Published private(set) var ledEnabled: Bool?
+    @Published private(set) var isCoolingPaused: Bool = false {
+        didSet { onStatusBarUpdate?() }
+    }
     @Published private(set) var deviceName: String = "黑鲨冰封 6 Pro"
 
     private var central: CBCentralManager!
@@ -176,6 +190,9 @@ final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelega
         }
         stopPolling()
         telemetry = nil
+        isCoolingPaused = false
+        selectedMode = nil
+        ledEnabled = nil
 
         if let savedStr = UserDefaults.standard.string(forKey: Self.lastPeripheralKey),
            let savedUUID = UUID(uuidString: savedStr),
@@ -213,6 +230,9 @@ final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelega
     func sendMode(_ mode: CoolerMode) {
         guard writePayload(mode.command) else { return }
         selectedMode = mode
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.queryCoolingState()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.pollTelemetry()
         }
@@ -222,6 +242,38 @@ final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelega
         let cmd = enabled ? LEDCommand.on : LEDCommand.off
         guard writePayload(cmd) else { return }
         ledEnabled = enabled
+    }
+
+    func setCoolingPaused(_ paused: Bool) {
+        let cmd = paused ? CoolingPowerCommand.pause : CoolingPowerCommand.resume
+        guard writePayload(cmd) else { return }
+        isCoolingPaused = paused
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.queryCoolingState()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            self?.pollTelemetry()
+        }
+    }
+
+    func toggleCoolingPaused() {
+        setCoolingPaused(!isCoolingPaused)
+    }
+
+    func queryCoolingState() {
+        writePayload(CoolingPowerCommand.queryState)
+    }
+
+    private func syncDeviceState() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.queryCoolingState()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
+            self?.writePayload(StateQueryCommand.coolingMode)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            self?.writePayload(StateQueryCommand.ledState)
+        }
     }
 
     @discardableResult
@@ -236,6 +288,7 @@ final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelega
     private func startPolling() {
         stopPolling()
         pollTelemetry()
+        syncDeviceState()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.pollTelemetry()
@@ -329,6 +382,9 @@ final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelega
             self.writeChar = nil
             self.notifyChar = nil
             self.telemetry = nil
+            self.isCoolingPaused = false
+            self.selectedMode = nil
+            self.ledEnabled = nil
             self.peripheral = nil
             self.state = .disconnected
             self.scheduleReconnect()
@@ -382,25 +438,64 @@ final class CoolerBLEManager: NSObject, ObservableObject, CBCentralManagerDelega
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
         let bytes = [UInt8](data)
-        guard bytes.count >= 10, bytes[0] == 0xA5, bytes[2] == 0x05 else { return }
+        guard bytes.count >= 5, bytes[0] == 0xA5 else { return }
 
         let checksum = bytes.dropLast().reduce(0) { ($0 + Int($1)) & 0xFF }
         guard UInt8(checksum) == bytes[bytes.count - 1] else { return }
 
-        let parsed = CoolerTelemetry(
-            coldTempC: Int(Int8(bitPattern: bytes[3])),
-            hotTempC: Int(Int8(bitPattern: bytes[4])),
-            fanRPM: Int(bytes[5]) | (Int(bytes[6]) << 8),
-            powerWatts: Int(bytes[7]),
-            updatedAt: Date()
-        )
-
-        Task { @MainActor in
-            self.telemetry = parsed
-            self.history.append(parsed)
-            if self.history.count > self.maxHistoryCount {
-                self.history.removeFirst(self.history.count - self.maxHistoryCount)
+        switch bytes[2] {
+        case 0x05:
+            guard bytes.count >= 10 else { return }
+            let parsed = CoolerTelemetry(
+                coldTempC: Int(Int8(bitPattern: bytes[3])),
+                hotTempC: Int(Int8(bitPattern: bytes[4])),
+                fanRPM: Int(bytes[5]) | (Int(bytes[6]) << 8),
+                powerWatts: Int(bytes[7]),
+                updatedAt: Date()
+            )
+            Task { @MainActor in
+                self.telemetry = parsed
+                self.history.append(parsed)
+                if self.history.count > self.maxHistoryCount {
+                    self.history.removeFirst(self.history.count - self.maxHistoryCount)
+                }
             }
+
+        case 0x07:
+            let paused = bytes[3] == 0x01
+            Task { @MainActor in
+                self.isCoolingPaused = paused
+            }
+
+        case 0x41:
+            let mode: CoolerMode?
+            switch bytes[3] {
+            case 0x00: mode = .overclock
+            case 0x01: mode = .smart
+            case 0x02: mode = .silent
+            default:   mode = nil
+            }
+            if let mode {
+                Task { @MainActor in
+                    self.selectedMode = mode
+                }
+            }
+
+        case 0x11:
+            let enabled: Bool?
+            switch bytes[3] {
+            case 0x00: enabled = true
+            case 0x03: enabled = false
+            default:   enabled = nil
+            }
+            if let enabled {
+                Task { @MainActor in
+                    self.ledEnabled = enabled
+                }
+            }
+
+        default:
+            break
         }
     }
 
@@ -675,18 +770,19 @@ struct CoolerDashboardView: View {
         VStack(spacing: 14) {
             // Header
             HStack(spacing: 10) {
+                let isPaused = ble.state.isConnected && ble.isCoolingPaused
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [Color.cyan, Color.blue],
+                                colors: isPaused ? [Color.orange, Color.orange.opacity(0.65)] : [Color.cyan, Color.blue],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                         )
                         .frame(width: 36, height: 36)
-                    Image(systemName: "snowflake")
-                        .font(.system(size: 18, weight: .semibold))
+                    Image(systemName: isPaused ? "pause.fill" : "snowflake")
+                        .font(.system(size: isPaused ? 16 : 18, weight: .semibold))
                         .foregroundStyle(.white)
                 }
 
@@ -695,26 +791,61 @@ struct CoolerDashboardView: View {
                         .font(.system(size: 15, weight: .semibold))
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(ble.state.statusColor)
+                            .fill(isPaused ? Color.orange : ble.state.statusColor)
                             .frame(width: 7, height: 7)
-                        Text(ble.state.statusLabel)
+                        Text(isPaused ? "制冷已暂停" : ble.state.statusLabel)
                             .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isPaused ? .orange : .secondary)
                     }
                 }
 
                 Spacer()
 
-                Button {
-                    ble.startScanOrReconnect()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 28, height: 28)
+                HStack(spacing: 6) {
+                    Button {
+                        ble.toggleCoolingPaused()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(isPaused ? "启动" : "暂停")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(
+                            Capsule()
+                                .fill(
+                                    isPaused
+                                        ? AnyShapeStyle(Color.cyan.gradient)
+                                        : AnyShapeStyle(Color.orange.opacity(0.14))
+                                )
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    isPaused ? Color.cyan : Color.orange.opacity(0.45),
+                                    lineWidth: 1
+                                )
+                        )
+                        .foregroundStyle(isPaused ? .white : .orange)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!ble.state.isConnected)
+                    .opacity(ble.state.isConnected ? 1.0 : 0.45)
+                    .help(isPaused ? "恢复半导体制冷" : "暂停半导体制冷（风扇保持散热）")
+
+                    Button {
+                        ble.startScanOrReconnect()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.bordered)
+                    .clipShape(Circle())
+                    .help("重新扫描 / 连接")
                 }
-                .buttonStyle(.bordered)
-                .clipShape(Circle())
-                .help("重新扫描 / 连接")
             }
 
             // 2x2 Telemetry Grid
@@ -762,9 +893,17 @@ struct CoolerDashboardView: View {
 
             // Cooling Mode Selector
             VStack(alignment: .leading, spacing: 8) {
-                Text("散热模式")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("散热模式")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if ble.state.isConnected && ble.isCoolingPaused {
+                        Text("制冷已暂停 · 风扇散热中")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.orange)
+                    }
+                }
 
                 HStack(spacing: 8) {
                     ForEach(CoolerMode.allCases) { mode in
@@ -1032,7 +1171,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusButton() {
         guard let button = statusItem.button else { return }
-        if let img = NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Black Shark Cooler") {
+        let isPaused = ble.state.isConnected && ble.isCoolingPaused
+        let symbolName = isPaused ? "pause.circle.fill" : "snowflake"
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Black Shark Cooler") {
             let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
             button.image = img.withSymbolConfiguration(cfg)
             button.imagePosition = .imageLeading
@@ -1041,7 +1182,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let text: String
         switch ble.state {
         case .connected:
-            if let t = ble.telemetry {
+            if isPaused {
+                if let t = ble.telemetry {
+                    text = "已暂停 · \(t.coldTempC)°C"
+                } else {
+                    text = "已暂停"
+                }
+            } else if let t = ble.telemetry {
                 text = "\(t.coldTempC)°C · \(t.powerWatts)W"
             } else {
                 text = "已连接"
